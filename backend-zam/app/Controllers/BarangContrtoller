@@ -1,0 +1,377 @@
+<?php
+
+namespace App\Controllers;
+
+use PhpOffice\PhpSpreadsheet\IOFactory;
+use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
+use App\Models\BarangModel;
+use App\Models\KategoriModel;
+use App\Models\KeluarMasukBarangModel;
+use CodeIgniter\RESTful\ResourceController;
+
+use App\Controllers\BaseController;
+use CodeIgniter\HTTP\ResponseInterface;
+
+use CodeIgniter\Database\Exceptions\DataException;
+
+
+
+
+class BarangController extends ResourceController
+{
+    protected $barangModel;
+    protected $kategoriModel;
+    protected $keluarmasukbarangModel;
+    protected $format = 'json';
+
+    
+    
+    public function __construct()
+    {
+        $this->barangModel = new BarangModel();
+        $this->kategoriModel = new KategoriModel();
+        $this->keluarmasukbarangModel = new KeluarMasukBarangModel();
+    }
+    
+    // ✅ Tangani preflight request OPTIONS
+    public function options()
+    {
+        return $this->response
+            ->setHeader('Access-Control-Allow-Origin', '*')
+            ->setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+            ->setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+            ->setStatusCode(200);
+    }
+
+    public function index()
+    {
+        $db = \Config\Database::connect();
+        $builder = $db->table('barang');
+        $builder->select('barang.*, kategori.nama_kategori');
+        $builder->join('kategori', 'kategori.id_kategori = barang.id_kategori', 'left'); // left join supaya tetap muncul walaupun kategori NULL
+        $builder->where('barang.deleted_at', null); // Kalau pakai soft delete, filter yang belum dihapus
+    
+        $query = $builder->get();
+        $data = $query->getResult();
+    
+        return $this->respond($data);
+    }
+    
+    // GET DATA BARANG BY ID
+    public function show($id_barang = null)
+    {
+        $data = $this->barangModel->find($id_barang);
+        return $data ? $this->respond($data) : $this->failNotFound("Data tidak ditemukan");
+    }
+    
+    // CREATE DATA BARANG
+    public function create()
+    {
+        $data = $this->request->getJSON(true); // Mengambil data JSON sebagai array
+
+        $newData = [
+            'nama_barang'     => esc($data['nama_barang']),
+            'sku_barang'      => esc($data['sku_barang']),
+            'id_kategori'     => esc($data['id_kategori']),
+            'harga_beli'      => esc($data['harga_beli']),
+            'harga_jual'      => esc($data['harga_jual']),
+            'stok'            => esc($data['stok']),
+        ];
+
+        // Insert data ke tabel barang
+        if ($this->barangModel->insert($newData)) {
+            // Ambil data terbaru yang baru saja ditambahkan
+            $insertedId = $this->barangModel->getInsertID();
+            $insertedData = $this->barangModel->find($insertedId);
+
+            // Menambahkan data ke tabel keluar masuk barang
+            $keluarMasukData = [
+                'tanggal'        => date('Y-m-d'),  // Gunakan tanggal hari ini atau sesuaikan
+                'jam'            => date('H:i:s'),  // Gunakan jam sekarang atau sesuaikan
+                'id_transaksi'   => 0, // Jika ada transaksi, sesuaikan dengan ID transaksi yang relevan
+                'id_barang'      => $insertedId, // ID barang yang baru saja ditambahkan
+                'stok_awal'      => 0, // Asumsikan stok awal 0 atau sesuai kebutuhan
+                'stok_masuk'     => esc($data['stok']), // Asumsikan stok masuk 0 pada saat barang baru
+                'stok_keluar'    => 0, // Asumsikan stok keluar 0 pada saat barang baru
+                'stok_akhir'     => esc($data['stok']), // Stok akhir sama dengan stok yang baru
+                'id_karyawan'    => $data['id_karyawan'] ?? 0, // Jika ada, masukkan ID karyawan yang membuat data
+            ];
+
+            // Insert data ke tabel keluar masuk barang
+            if ($this->keluarmasukbarangModel->insert($keluarMasukData)) {
+                return $this->respondCreated([
+                    'message' => 'Barang dan data keluar masuk barang berhasil ditambahkan',
+                    'barang' => $insertedData
+                ]);
+            } else {
+                return $this->failServerError('Gagal menambahkan data ke tabel keluar masuk barang');
+            }
+
+        } else {
+            return $this->fail('Gagal menambah data barang');
+        }
+    }
+     
+    
+    public function addStok($id_barang = null)
+    {
+        $data = $this->request->getJSON(true); // Ambil JSON dari request
+
+        // Validasi input stok tambahan
+        if (!isset($data['stok_tambahan']) || !is_numeric($data['stok_tambahan'])) {
+            return $this->failValidationErrors('stok_tambahan harus diisi dan berupa angka.');
+        }
+
+        // Cek apakah barang dengan id_barang ada
+        $barang = $this->barangModel->find($id_barang);
+
+        if (!$barang) {
+            return $this->failNotFound("Barang dengan ID $id_barang tidak ditemukan.");
+        }
+
+        // Hitung stok baru
+        $stokBaru = $barang['stok'] + (int) $data['stok_tambahan']; // Jika stok_tambahan negatif, maka stok berkurang
+
+        // Update stok di database
+        if ($this->barangModel->update($id_barang, ['stok' => $stokBaru])) {
+            // Setelah stok berhasil diperbarui, masukkan data ke tabel keluar masuk barang
+            $keluarMasukData = [
+                'tanggal'        => date('Y-m-d'),
+                'jam'            => date('H:i:s'),
+                'id_transaksi'   => 0, // Sesuaikan jika ada transaksi
+                'id_barang'      => $id_barang,
+                'stok_awal'      => $barang['stok'], // Stok awal sebelum diupdate
+                'stok_masuk'     => (int) $data['stok_tambahan'] > 0 ? (int) $data['stok_tambahan'] : 0, // Masukkan stok masuk jika positif
+                'stok_keluar'    => (int) $data['stok_tambahan'] < 0 ? abs((int) $data['stok_tambahan']) : 0, // Masukkan stok keluar jika negatif
+                'stok_akhir'     => $stokBaru, // Stok akhir = stok awal + stok masuk - stok keluar
+                'id_karyawan'    => $data['id_karyawan'] ?? 0,
+            ];
+
+            // Insert data ke tabel keluar masuk barang
+            $this->keluarmasukbarangModel->insert($keluarMasukData);
+
+            return $this->respond([
+                'status' => 'success',
+                'message' => 'Stok barang berhasil ditambahkan/dikurangi dan tercatat di keluar masuk barang.',
+                'stok_sekarang' => $stokBaru,
+            ]);
+        } else {
+            return $this->fail('Gagal menambahkan stok.');
+        }
+    }
+
+
+    public function massUpload()
+    {
+        $file = $this->request->getFile('file');
+        if (!$file->isValid()) {
+            log_message('error', 'File upload gagal: File tidak valid.');
+            return $this->fail('File tidak valid.');
+        }
+
+        $ext = $file->getClientExtension();
+        if (!in_array($ext, ['csv', 'xls', 'xlsx'])) {
+            log_message('error', 'File upload gagal: Ekstensi file tidak sesuai, harus CSV atau Excel.');
+            return $this->fail('File harus CSV atau Excel.');
+        }
+
+        $filePath = WRITEPATH . 'uploads/' . $file->getRandomName();
+        $file->move(WRITEPATH . 'uploads', basename($filePath));
+
+        log_message('info', 'File berhasil diupload: ' . $filePath);
+
+        $spreadsheet = IOFactory::load($filePath);
+        $rows = $spreadsheet->getActiveSheet()->toArray();
+
+        $model = new BarangModel();
+        $db = \Config\Database::connect();
+        $db->transBegin();
+
+        $berhasil = 0;
+        $gagal = 0;
+        $baris_error = [];
+
+        try {
+            foreach (array_slice($rows, 1) as $i => $row) {
+                $baris_ke = $i + 2;
+
+                // Ambil nama_kategori dari file
+                $nama_kategori = trim($row[2]);
+                log_message('info', 'Mencari kategori untuk nama_kategori: ' . $nama_kategori);
+
+                // Cari kategori berdasarkan nama_kategori
+                $kategori = $this->kategoriModel->where('nama_kategori', $nama_kategori)->first();
+                if (!$kategori) {
+                    $baris_error[] = [
+                        'baris' => $baris_ke,
+                        'error' => "Kategori '{$nama_kategori}' tidak ditemukan.",
+                        'data' => $row
+                    ];
+                    $gagal++;
+                    log_message('error', 'Kategori tidak ditemukan: ' . $nama_kategori);
+                    continue;
+                }
+
+                // ID kategori yang ditemukan
+                $id_kategori = $kategori['id_kategori'];
+                log_message('info', 'ID Kategori ditemukan: ' . $id_kategori);
+
+                // Validasi minimal nama dan harga
+                if (empty(trim($row[0]))) {
+                    $baris_error[] = [
+                        'baris' => $baris_ke,
+                        'error' => "Nama barang kosong.",
+                        'data' => $row
+                    ];
+                    $gagal++;
+                    continue;
+                }
+
+                if (!is_numeric($row[3]) || !is_numeric($row[4])) {
+                    $baris_error[] = [
+                        'baris' => $baris_ke,
+                        'error' => "Harga beli/jual tidak valid.",
+                        'data' => $row
+                    ];
+                    $gagal++;
+                    continue;
+                }
+
+                // Jika stok kosong/null, set default ke 0
+                $stok = isset($row[5]) && is_numeric($row[5]) ? (int) $row[5] : 0;
+
+                $data = [
+                    'nama_barang' => trim($row[0]),
+                    'sku_barang' => trim($row[1]),
+                    'id_kategori' => $id_kategori, // Menggunakan ID kategori yang ditemukan
+                    'harga_beli' => (int) $row[3],
+                    'harga_jual' => (int) $row[4],
+                    'stok' => $stok,
+                    'status' => $row[6] ?? 1
+                ];
+
+                // Insert data ke tabel barang
+                if ($model->insert($data)) {
+                    // Ambil data barang yang baru saja dimasukkan
+                    $insertedId = $model->getInsertID();
+                    log_message('info', 'Barang berhasil ditambahkan dengan ID: ' . $insertedId);
+
+                    // Menambahkan data ke tabel keluar masuk barang (stok masuk)
+                    $keluarMasukData = [
+                        'tanggal'        => date('Y-m-d'),
+                        'jam'            => date('H:i:s'),
+                        'id_transaksi'   => 0,
+                        'id_barang'      => $insertedId,
+                        'stok_awal'      => 0,
+                        'stok_masuk'     => $stok,
+                        'stok_keluar'    => 0,
+                        'stok_akhir'     => $stok,
+                        'id_karyawan'    => $row[7] ?? 0,
+                    ];
+
+                    // Insert data ke tabel keluar masuk barang
+                    $this->keluarmasukbarangModel->insert($keluarMasukData);
+
+                    $berhasil++;
+                } else {
+                    $gagal++;
+                }
+            }
+
+            if ($db->transStatus() === false) {
+                $db->transRollback();
+                log_message('error', 'Transaksi database dibatalkan karena kesalahan.');
+                return $this->fail("Upload dibatalkan karena kesalahan data.");
+            }
+
+            $db->transCommit();
+            log_message('info', 'Upload selesai: Berhasil ' . $berhasil . ', Gagal ' . $gagal);
+
+            return $this->respond([
+                'berhasil' => $berhasil,
+                'gagal' => $gagal,
+                'data_error' => $baris_error,
+                'data' => $model->orderBy('id_barang', 'DESC')->findAll($berhasil),
+            ], 201);
+
+        } catch (\Throwable $e) {
+            $db->transRollback();
+            log_message('error', 'Error saat upload: ' . $e->getMessage());
+            return $this->fail("Upload dibatalkan: " . $e->getMessage());
+        }
+    }
+
+    
+    
+    // DOWNLOAD FILE ERROR
+    public function downloadErrorFile()
+    {
+        $filename = $this->request->getGet('name'); // ambil nama file dari query
+        $fullPath = WRITEPATH . 'uploads/' . $filename;
+
+        if (!file_exists($fullPath)) {
+            return $this->failNotFound('File tidak ditemukan.');
+        }
+
+        return $this->response->download($fullPath, null)->setFileName('data_gagal_upload.xlsx');
+    }
+
+
+    // UPDATE DATA BARANG
+    public function update($id_barang = null)
+    {
+        $input = $this->request->getJSON(true); // true = bentuk array
+
+        if (!$input) {
+            return $this->failValidationErrors("Data tidak valid.");
+        }
+
+        // Pastikan data barang yang mau diupdate memang ada
+        if (!$this->barangModel->find($id_barang)) {
+            return $this->failNotFound("Data barang dengan ID $id_barang tidak ditemukan.");
+        }
+
+        // Ambil data yang dikirimkan dari FE
+        $data = [
+            'nama_barang'  => $input['nama_barang'] ?? null,
+            'sku_barang'   => $input['sku_barang'] ?? null,
+            'id_kategori'  => $input['id_kategori'] ?? 0,
+            'harga_beli'   => $input['harga_beli'] ?? 0,
+            'harga_jual'   => $input['harga_jual'] ?? 0,
+            'stok'         => $input['stok'] ?? 0,
+            'status'       => $input['status'] ?? 0,
+        ];
+
+        // Validasi sederhana
+        if (!$data['nama_barang'] || !$data['sku_barang'] || !$data['id_kategori']) {
+            return $this->failValidationErrors("Nama barang, SKU, dan Kategori wajib diisi.");
+        }
+
+        // Lanjut update data
+        if ($this->barangModel->update($id_barang, $data)) {
+            return $this->respond([
+                'status' => 'success',
+                'message' => 'Barang berhasil diperbarui.',
+            ]);
+        }
+
+        // Jika gagal update
+        return $this->fail("Gagal memperbarui barang.");
+    }
+
+
+    // DELETE DATA BARANG (Soft Delete)
+    public function delete($id_barang = null)
+    {
+        if (!$this->barangModel->find($id_barang)) {
+            return $this->failNotFound("Data dengan ID $id_barang tidak ditemukan.");
+        }
+
+        if ($this->barangModel->delete($id_barang)) {
+            return $this->respondDeleted(['message' => 'Barang berhasil dihapus']);
+        } else {
+            return $this->failServerError('Gagal menghapus barang.');
+        }
+    }
+}
